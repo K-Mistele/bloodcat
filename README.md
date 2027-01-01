@@ -1,52 +1,85 @@
 # Bloodcat
 
-Bloodcat copies bytes between a TCP connection and standard input and output. It implements a small subset of Netcat in Blood.
+Bloodcat is a Netcat implementation in [Blood](https://github.com/anomalyco/blood). It targets the CLI of [Debian 13 netcat-openbsd 1.229-1](https://manpages.debian.org/trixie/netcat-openbsd/nc.openbsd.1.en.html) on Linux, not traditional Netcat or Ncat. It does not execute commands or provide TLS.
 
-## Build and test
+## Build
 
-Use [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) and Clang 16 or newer. Tested on Linux x86-64 with Clang 18.1.3. Blood is pre-alpha, so newer versions may not compile this code. The `ffi` entry in `package.blood` permits the standard library's POSIX `poll` binding.
-
-Run from the project root:
+Use Blood 0.0.29, Clang 16+ and a 64-bit Linux host. The package pins the tested Blood version. From the checkout root:
 
 ```sh
 blood test
 blood check
 blood lint
 blood build -o ./bloodcat
+./bloodcat -h
+```
+
+Help and diagnostics go to stderr. Stdout carries received bytes, except with `-F`, which passes a connected descriptor over a Unix socket.
+
+## Try it on loopback
+
+In one terminal, listen for a single TCP connection:
+
+```sh
+printf 'from listener\n' | ./bloodcat -lN 127.0.0.1 45454
+```
+
+In a second terminal:
+
+```sh
+printf 'from client\n' | ./bloodcat -N 127.0.0.1 45454
+```
+
+Each terminal prints the other side's message and exits. By default, stdin EOF alone does **not** shut down the connection. Use `-N` when the peer needs EOF before it replies. For interactive input, end stdin with Ctrl+D on an empty line.
+
+For UDP, start the receiver first:
+
+```sh
+./bloodcat -nuldW1 127.0.0.1 45455
+```
+
+Then send one datagram:
+
+```sh
+printf 'hello\n' | ./bloodcat -nu -q0 127.0.0.1 45455
+```
+
+**Specify a loopback address for local tests.** Like Debian Netcat, `-l PORT` listens on a wildcard address. Traffic is plaintext. Only connect to systems you are authorized to use. HTTP CONNECT proxy credentials use Basic authentication, not encryption.
+
+## Options
+
+| Flags | Behavior |
+| --- | --- |
+| `-4`, `-6`, `-u`, `-U`, `-Z` | IPv4 or IPv6, datagrams, Unix sockets (including Linux `@` abstract names), or kernel DCCP |
+| `-l`, `-k`, `-s`, `-p` | Listen, accept repeatedly, or set source address and port |
+| `-n`, `-v`, `-r`, `-z` | Numeric addresses, verbose output, shuffle destination ports, or check ports without a relay |
+| `-N`, `-q`, `-d`, `-w`, `-W`, `-i` | Half-close on EOF, quit delay, ignore stdin, timeout, receive limit, or line interval |
+| `-C`, `-t` | Translate outgoing bare LF to CRLF or reject Telnet option negotiation |
+| `-I`, `-O`, `-M`, `-m`, `-T`, `-b`, `-D` | Buffer sizes, TTL/hop limits, traffic class, broadcast permission, or socket debugging |
+| `-X`, `-x`, `-P` | SOCKS4, SOCKS5 (default), or HTTP CONNECT proxy, address and optional HTTP user |
+| `-S`, `-F`, `-V`, `-h` | Kernel TCP MD5 option, descriptor passing, alternate routing table (unsupported on Debian), or help |
+
+Use a numeric port, a service name from `/etc/services`, or a list of ports and inclusive ranges. `-w` does not time out a TCP listener waiting to accept. It applies to the outbound connection and idle relay, not proxy negotiation. `-k -u` accepts datagrams from multiple senders without choosing a single reply address.
+
+## Checks
+
+The standalone tests use Python 3.10+ and local peers. The differential suite takes an actual Debian `nc.openbsd` executable as its first argument. On Debian 13 with `netcat-openbsd` installed:
+
+```sh
 python3 tests/loopback.py
+python3 tests/proxy.py
+python3 tests/fdpass.py
+python3 tests/debian_compat.py /usr/bin/nc.openbsd ./bloodcat
 ```
 
-Only the loopback tests require Python (3.8+). They use standard-library TCP peers to check binary transfers, both EOF orders, live exchange, and command-line errors.
+The suite starts both programs as `nc`, compares exit codes, bytes, error messages and timing, and uses synthetic data in private pseudo-terminals for credential prompts. Help must cover the same switches and usage and use the same stream and exit status. `STRICT_HELP=1` also compares the full help text and will report the intentional Bloodcat branding and wording difference.
 
-## Try it
+## Compatibility limits
 
-In one terminal, listen for one connection on `127.0.0.1`:
-
-```sh
-printf 'from listener\n' | ./bloodcat -l 45454
-```
-
-In another terminal, connect to it:
-
-```sh
-printf 'from client\n' | ./bloodcat 127.0.0.1 45454
-```
-
-The first terminal prints `from client`, the second prints `from listener`, and both exit. Omit the `printf` pipelines to type messages instead. End input in each terminal with Ctrl+D on an empty line.
-
-## Usage
-
-```text
-bloodcat HOST PORT
-bloodcat -l [HOST] PORT
-bloodcat -h | --help
-```
-
-`HOST` can be a hostname or IP address. `PORT` is a decimal integer from 1 to 65535. To listen on a specific local address, use `./bloodcat -l 127.0.0.1 45454`. Avoid exposing the listener to untrusted networks: traffic is plaintext, with no authentication.
-
-Stdin EOF shuts down only the socket's write side. Bloodcat keeps receiving until the peer finishes. If the peer finishes first, Bloodcat can still send until stdin ends. There is no idle timeout. Keep stdout draining, since a blocked output pipe can pause the relay.
-
-Exit codes: `0` for success or help, `1` for network or I/O errors, `2` for invalid arguments. Diagnostics go to stderr. No UDP, repeated accepts, TLS, or command execution.
+- Linux x86-64 is the tested target. `-F` relies on Linux's 64-bit `sendmsg` ABI. DCCP, TCP MD5, debug permissions, and other socket options depend on the host kernel.
+- The tests exercise loopback, not live infrastructure. DNS order, configured service databases, arbitrary option combinations, privileged settings, and timing under load can differ. `-r` shuffles remote ports, not a range of local bind ports.
+- Bloodcat does not echo an HTTP proxy's status line after sending credentials. A malicious proxy could otherwise reflect them into stderr.
+- Unix socket files are not unlinked before binding. Remove a stale socket you own before reusing its name.
 
 ## License
 

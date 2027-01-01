@@ -1,0 +1,266 @@
+namespace bloodcat
+
+priv struct ProxyError { reason: str }
+
+priv fn proxy_address(address: str, protocol: str) -> (str, str) fails { ProxyError } {
+    let service = if protocol == "connect" { "3128" } else { "1080" }
+    if address.starts_with("[") {
+        let end = address.find("]") catch {
+            NotFound {} => fail ProxyError { reason: "missing closing bracket in proxy" },
+        }
+        if end + 1 < address.len() {
+            if address.byte(end + 1) != ':' { fail ProxyError { reason: "garbage proxy port delimiter" } }
+            service = address[end + 2..address.len()].clone()
+        }
+        return (address[1..end].clone(), service)
+    }
+    let colon = address.rfind(":") ?? address.len()
+    if colon < address.len() { service = address[colon + 1..address.len()].clone() }
+    (address[0..colon].clone(), service)
+}
+
+test "proxy service defaults and delimiters" {
+    let (ipv4, socks) = proxy_address("127.0.0.1", "5")?
+    assert ipv4 == "127.0.0.1" && socks == "1080"
+    let (ipv6, http) = proxy_address("[::1]", "connect")?
+    assert ipv6 == "::1" && http == "3128"
+    let (host, service) = proxy_address("[::1]:http", "4")?
+    assert host == "::1" && service == "http"
+}
+
+priv fn proxy_send(socket: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { ProxyError } {
+    std.sys.Net.send(socket, data) catch {
+        std.sys.IoError { kind, .. } => fail ProxyError { reason: "proxy write: ${kind.message()}" },
+    }
+}
+
+// A single TCP read can also contain the first bytes of the tunneled stream.
+priv fn socks_read(socket: std.os.Fd, count: u64) -> std.bytes.Bytes
+    needs { std.sys.Net } fails { ProxyError } {
+    let reply = std.bytes.Bytes.with_capacity(count)
+    while reply.len() < count {
+        let left = count - reply.len()
+        let reason = match (try std.sys.Net.recv_upto(socket, mut reply, left)) {
+            .Ok(0) => "Broken pipe",
+            .Ok(_) => continue,
+            .Err(error) => error.kind.message(),
+        }
+        // Debian reports the three-byte greeting size for a short method reply.
+        let expected = if count == 2 { 3 } else { count }
+        fail ProxyError { reason: "read failed (${reply.len()}/$expected): $reason" }
+    }
+    reply
+}
+
+priv fn socks4_address(host: str, port: u16) -> std.sys.Ipv4Addr
+    needs { std.sys.Dns } fails { ProxyError } {
+    if numeric_ip(host) is .Some(.V4(ip)) { return ip }
+    let ips = std.sys.Dns.resolve(host) ?? []
+    for ip in ips {
+        let address: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(ip)
+        if address is .Some(v4) { return v4 }
+    }
+    let reason = if ips.is_empty() { "Name or service not known" } else { "Address family for hostname not supported" }
+    fail ProxyError { reason: "getaddrinfo(\"$host\", \"$port\"): $reason" }
+}
+
+priv fn socks4(socket: std.os.Fd, host: str, port: u16)
+    needs { std.sys.Dns, std.sys.Net } fails { ProxyError } {
+    let address = socks4_address(host, port)?
+    let request = std.bytes.Bytes.new()
+    request.push_bytes([4, 1])
+    request.push_u16_be(port)
+    request.push_bytes(address.octets())
+    request.push_byte(0)
+    proxy_send(socket, request)?
+    let reply = socks_read(socket, 8)?
+    let reason = match reply.view_of()[1] {
+        90 => return,
+        91 => "Request rejected or failed",
+        92 => "SOCKS server cannot connect to identd on the client",
+        93 => "Client program and identd report different user-ids",
+        _ => "Unknown error",
+    }
+    fail ProxyError { reason: "connection failed, SOCKSv4 error: $reason" }
+}
+
+priv fn socks5_request(host: str, port: u16) -> std.bytes.Bytes fails { ProxyError } {
+    let request = std.bytes.Bytes.new()
+    request.push_bytes([5, 1, 0])
+    // Leave names for the SOCKS server to resolve, even with -n.
+    let address = numeric_ip(host)
+    match address {
+        .Some(.V4(ip)) => {
+            request.push_byte(1)
+            request.push_bytes(ip.octets())
+        },
+        .Some(.V6(ip)) => {
+            request.push_byte(4)
+            request.push_bytes(ip.octets())
+        },
+        .None => {
+            if host.len() > 255 { fail ProxyError { reason: "host name too long for SOCKS5" } }
+            request.push_byte(3)
+            request.push_byte(host.len().to_u8())
+            request.push_str(host)
+        },
+    }
+    request.push_u16_be(port)
+    request
+}
+
+priv fn socks5(socket: std.os.Fd, host: str, port: u16)
+    needs { std.sys.Net } fails { ProxyError } {
+    proxy_send(socket, [5, 1, 0])?
+    let method = socks_read(socket, 2)?
+    if method.view_of()[1] == 255 { fail ProxyError { reason: "authentication method negotiation failed" } }
+    let request = socks5_request(host, port)?
+    proxy_send(socket, request)?
+    let reply = socks_read(socket, 4)?
+    let code = reply.view_of()[1]
+    if code != 0 {
+        let reason = match code {
+            1 => "General SOCKS server failure",
+            2 => "Connection not allowed by ruleset",
+            3 => "Network unreachable",
+            4 => "Host unreachable",
+            5 => "Connection refused",
+            6 => "TTL expired",
+            7 => "Command not supported",
+            8 => "Address type not supported",
+            _ => "Unknown error",
+        }
+        fail ProxyError { reason: "connection failed, SOCKSv5 error: $reason" }
+    }
+    let size: u64 = match reply.view_of()[3] {
+        1 => 6,
+        4 => 18,
+        _ => fail ProxyError { reason: "connection failed, unsupported address type" },
+    }
+    let _ = socks_read(socket, size)?
+}
+
+priv fn proxy_line(socket: std.os.Fd) -> std.bytes.Bytes
+    needs { std.sys.Net } fails { ProxyError } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 1024 {
+        let i = line.len()
+        match (try std.sys.Net.recv_upto(socket, mut line, 1)) {
+            .Ok(0) => fail ProxyError { reason: "proxy read: Broken pipe" },
+            .Ok(_) => (),
+            .Err(error) => fail ProxyError { reason: "proxy read: ${error.kind.message()}" },
+        }
+        let c = line.view_of()[i]
+        if c == '\r' || c == '\n' { line.truncate(i) }
+        if c == '\n' { return line }
+    }
+    fail ProxyError { reason: "proxy read too long" }
+}
+
+// A pipe on stdin belongs to the tunnel, never to the password prompt.
+priv fn read_password(prompt: str, mut credentials: std.bytes.Bytes, limit: u64)
+    needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let tty = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move tty)
+    let mode = std.sys.Tty.raw_mode(tty)?
+    defer {
+        std.sys.Tty.restore(tty, mode) ?? ()
+        std.sys.Fs.write_all(tty, "\n") ?? ()
+    }
+    std.sys.Fs.write_all(tty, prompt)?
+    let start = credentials.len()
+    loop {
+        let i = credentials.len()
+        if std.sys.Fs.read_some_max(tty, mut credentials, 1)? == 0 { fail std.sys.io_of(std.os.EIO, "") }
+        match credentials.view_of()[i] {
+            '\r' | '\n' => {
+                credentials.truncate_zeroize(i)
+                return
+            },
+            3 | 4 => fail std.sys.io_of(std.os.EINTR, ""),
+            8 | 127 => credentials.truncate_zeroize(if i == start { start } else { i - 1 }),
+            _ => if i - start >= limit { credentials.truncate_zeroize(i) },
+        }
+    }
+}
+
+priv fn proxy_authorize(socket: std.os.Fd, username: str, server: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Tty } fails { ProxyError } {
+    let credentials = std.bytes.Bytes.with_capacity(username.len() + 257)
+    defer credentials.zeroize()
+    credentials.push_str(username)
+    credentials.push_byte(':')
+    let prompt = "Proxy password for ${username}@$server: "
+    let end = prompt.floor_char_boundary(std.num.min(prompt.len(), 511))
+    read_password(prompt[0..end], mut credentials, 255) catch {
+        _ => fail ProxyError { reason: "Unable to read proxy passphrase" },
+    }
+    if credentials.len() > 765 { fail ProxyError { reason: "Proxy username/password too long" } }
+    let token = std.enc.base64_str(credentials, .Standard)
+    defer std.text.zeroize(mut token)
+    let prefix = "Proxy-Authorization: Basic "
+    if prefix.len() + token.len() + 2 >= 1024 { fail ProxyError { reason: "Proxy auth response too long" } }
+    proxy_send(socket, prefix)?
+    proxy_send(socket, token)?
+    proxy_send(socket, "\r\n")?
+}
+
+priv fn http_connect(socket: std.os.Fd, options: Options, server: str, port: u16, retry: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Tty } fails { ProxyError } {
+    let host = options.host
+    for delimiter in [" ", "\t", "\r", "\n", "[", "]"] {
+        if host.contains(delimiter) { fail ProxyError { reason: "Invalid hostname" } }
+    }
+    let target = if host.contains(":") { "[$host]" } else { host.clone() }
+    let request = "CONNECT $target:$port HTTP/1.0\r\n"
+    if request.len() >= 1024 { fail ProxyError { reason: "hostname too long" } }
+    proxy_send(socket, request)?
+    if retry { proxy_authorize(socket, options.username, server)? }
+    proxy_send(socket, "\r\n")?
+    let reply = proxy_line(socket)?
+    let status = reply.view_of()
+    if !options.username.is_empty() && (std.bytes.starts_with(status, "HTTP/1.0 407") || std.bytes.starts_with(status, "HTTP/1.1 407")) {
+        return false
+    }
+    if !std.bytes.starts_with(status, "HTTP/1.0 200") && !std.bytes.starts_with(status, "HTTP/1.1 200") {
+        // Do not echo a server's response after supplying credentials.
+        if retry { fail ProxyError { reason: "Proxy error" } }
+        let message = reply.to_str() ?? ""
+        fail ProxyError { reason: "Proxy error: \"$message\"" }
+    }
+    for _ in 0..64 {
+        if proxy_line(socket)?.is_empty() { return true }
+    }
+    fail ProxyError { reason: "Too many proxy headers received" }
+}
+
+priv fn proxy_connect(options: Options, port: u16, key: [u8]) -> std.os.Fd
+    needs { std.sys.Dns, std.sys.Net, std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Tty, Native }
+    fails { std.sys.IoError } {
+    try {
+        let (server, service) = proxy_address(options.proxy, options.protocol)?
+        for attempt in 0..4 {
+            let socket = dial_proxy(options, server, service, key)?
+            errdefer std.sys.Net.close_quiet(move socket)
+            match options.protocol {
+                "4" => socks4(socket, options.host, port)?,
+                "5" => socks5(socket, options.host, port)?,
+                _ => {
+                    if !http_connect(socket, options, server, port, attempt != 0)? {
+                        std.sys.Net.close_quiet(move socket)
+                        if attempt != 0 { std.sys.Stdio.eprintln("Proxy authentication failed") }
+                        continue
+                    }
+                },
+            }
+            return move socket
+        }
+        fail ProxyError { reason: "Too many authentication failures" }
+    } catch {
+        ProxyError { reason } => {
+            std.sys.Stdio.eprintln("${options.name}: $reason")
+            fail std.sys.io_of(std.os.EPROTO, "")
+        },
+        _ => ?
+    }
+}

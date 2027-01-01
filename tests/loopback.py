@@ -52,7 +52,7 @@ class Loopback(unittest.TestCase):
             source.write(DATA)
             source.seek(0)
             server.settimeout(TIMEOUT)
-            with bloodcat(HOST, str(server.getsockname()[1]), stdin=source) as process:
+            with bloodcat("-N", HOST, str(server.getsockname()[1]), stdin=source) as process:
                 peer, _ = server.accept()
                 with peer:
                     peer.settimeout(TIMEOUT)
@@ -63,7 +63,7 @@ class Loopback(unittest.TestCase):
     def test_client_receives_reply_after_stdin_eof(self):
         with socket.create_server((HOST, 0)) as server:
             server.settimeout(TIMEOUT)
-            with bloodcat("localhost", str(server.getsockname()[1])) as process:
+            with bloodcat("-N", "localhost", str(server.getsockname()[1])) as process:
                 peer, _ = server.accept()
                 with peer:
                     peer.settimeout(TIMEOUT)
@@ -76,12 +76,12 @@ class Loopback(unittest.TestCase):
                 self.assertEqual(process.stderr.read(), b"")
 
     def test_listener_receives_before_stdin_and_sends_after_peer_eof(self):
-        for host in [(), (HOST,)]:
+        for host in [(HOST,), ("localhost", "-4")]:
             with self.subTest(host=host):
                 with socket.socket() as reservation:
                     reservation.bind((HOST, 0))
                     address = reservation.getsockname()
-                with bloodcat("-l", *host, str(address[1])) as process:
+                with bloodcat("-lN", *host, str(address[1])) as process:
                     with connect_when_ready(address, process) as peer:
                         peer.sendall(DATA)
                         peer.shutdown(socket.SHUT_WR)
@@ -115,12 +115,13 @@ class Loopback(unittest.TestCase):
             unused.bind((HOST, 0))
             port = str(unused.getsockname()[1])
             cases = [
-                (["--help"], 0, b"Usage:"),
-                ([], 2, b"Usage:"),
-                (["-l", "0"], 2, b"65535"),
-                (["-e", "123"], 2, b"Usage:"),
-                (["bad host", port], 1, b"cannot resolve"),
-                ([HOST, port], 1, b"refused"),
+                (["-h"], 0, b"usage:"),
+                (["--help"], 1, b"invalid option"),
+                ([], 1, b"usage:"),
+                ([HOST, "0"], 1, b"too small"),
+                (["-e", "123"], 1, b"invalid option"),
+                (["-n", "bad host", port], 1, b"getaddrinfo"),
+                (["-v", HOST, port], 1, b"refused"),
             ]
             for args, status, message in cases:
                 with self.subTest(args=args):
@@ -128,8 +129,8 @@ class Loopback(unittest.TestCase):
                         [PROGRAM, *args], input=b"", capture_output=True, timeout=TIMEOUT
                     )
                     self.assertEqual(result.returncode, status, result.stderr)
-                    self.assertIn(message, result.stderr if status else result.stdout)
-                    self.assertEqual(result.stdout if status else result.stderr, b"")
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stdout, b"")
 
 
 if __name__ == "__main__":

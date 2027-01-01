@@ -1,0 +1,78 @@
+namespace bloodcat
+
+// getaddrinfo accepts numbers in inet_aton form, including 127.1 and 0x7f000001.
+// With -n we must not ask a DNS server to distinguish these from hostnames.
+priv fn numeric_ip(host: str) -> Option<std.sys.IpAddr> {
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if literal.is_some() { return literal }
+    if host.is_empty() || host.len() > 64 { return .None }
+    let parts = host.split(".")
+    if parts.len() > 4 { return .None }
+    let bits: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.byte(0) < '0' || part.byte(0) > '9' { return .None }
+        let value = if part.starts_with("0x") || part.starts_with("0X") {
+            std.num.parse_u64_radix(part[2..part.len()], 16) ?? std.u64.MAX
+        } else if part.starts_with("0") {
+            std.num.parse_u64_radix(part, 8) ?? std.u64.MAX
+        } else {
+            std.num.parse_u64(part) ?? std.u64.MAX
+        }
+        if i + 1 == parts.len() {
+            if value >= (1 << (32 - 8 * i)) { return .None }
+            bits |= value
+        } else {
+            if value > 255 { return .None }
+            bits |= value << (24 - 8 * i)
+        }
+    }
+    .Some(.V4(std.sys.Ipv4Addr.from_bits(bits.to_u32())))
+}
+
+priv fn resolve(host: str, port: u16, family: Family, numeric: bool, client: bool)
+    -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Failure } {
+    if host.is_empty() {
+        if family is .V6 { return [std.sys.SocketAddr.unspecified_v6(port)] }
+        return [std.sys.SocketAddr.unspecified(port)]
+    }
+    let label = if client { "getaddrinfo for host \"$host\" port $port" } else { "getaddrinfo" }
+    let all: Vec<std.sys.SocketAddr> = []
+    if numeric_ip(host) is .Some(ip) {
+        all.push(std.sys.SocketAddr.from_ip(ip, port))
+    } else if !numeric {
+        let names: Vec<str> = std.sys.Dns.resolve(host) ?? []
+        all = std.sys.SocketAddr.from_dns(names, port) ?? []
+    }
+    if all.is_empty() { fail Failure { message: "$label: Name or service not known" } }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    for address in all {
+        if family is .V4 && address.is_v6() { continue }
+        if family is .V6 && address.is_v4() { continue }
+        addresses.push(address)
+    }
+    if addresses.is_empty() { fail Failure { message: "$label: Address family for hostname not supported" } }
+    move addresses
+}
+
+priv fn endpoint(socket: std.os.Fd, peer: bool) -> std.sys.SocketAddr needs { std.os.Libc }
+    fails { std.os.Errno } {
+    let addr = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    if peer {
+        std.os.Libc.getpeername(socket.borrow().raw_fd(), mut addr, mut len)?
+    } else {
+        std.os.Libc.getsockname(socket.borrow().raw_fd(), mut addr, mut len)?
+    }
+    std.os.sockaddr_decode(addr, len.len)?
+}
+
+priv fn address_text(address: std.sys.SocketAddr, numeric: bool) -> str needs { Native } {
+    let ip = address.ip().text()
+    if numeric { return ip }
+    let (addr, len) = std.os.sockaddr_encode(address)
+    let name: Vec<u8> = Vec.filled(1025, 0)
+    if Native.host_name(addr, len, mut name.items.slice_mut(0, 1025), 1025, 0, 0, 0) != 0 { return ip }
+    let end = std.bytes.find_byte(name, 0, name.len(), 0)
+    std.text.from_utf8_slice(name[0..end]) ?? ip
+}

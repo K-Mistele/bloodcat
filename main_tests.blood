@@ -1,21 +1,48 @@
 namespace bloodcat
 
-test "client accepts a hostname and the highest TCP port" {
-    let options = parse(["localhost", "65535"])
-    assert options is .Some
+priv fn parse_test_args(args: [str]) -> Options needs { std.sys.Fs, std.sys.Tty } fails { Failure, Usage, Help } {
+    let key = std.bytes.Bytes.new()
+    parse(args, mut key)?
 }
 
-test "listener defaults to IPv4 loopback" {
-    let .Some(options) = parse(["-l", "1234"]) else { assert false; return }
-    assert options.host == "127.0.0.1"
-    assert options.mode is .Listen
-    assert options.port == 1234
-}
-
-test "bad ports and unsupported flags are rejected" {
-    for port in ["", "0", "-1", "65536", "+1", "23x", "18446744073709551616"] {
-        assert parse(["localhost", port.clone()]) is .None
+test "grouped short options and attached numeric arguments" {
+    provide { std.sys.SystemFs, std.sys.Tty.Live } {
+        let o = parse_test_args(["-6uvNw2", "::1", "53"])?
+        assert o.family is .V6
+        assert o.udp && o.verbose && o.shutdown
+        assert o.timeout_ms == 2000
     }
-    assert parse(["-u", "1"]) is .None
-    assert parse(["-l"]) is .None
+}
+
+test "a listener accepts source options instead of positional operands" {
+    provide { std.sys.SystemFs, std.sys.Tty.Live } {
+        let o = parse_test_args(["-l", "-s", "127.0.0.1", "-p", "0"])?
+        assert o.host == "127.0.0.1"
+        assert o.ports[0] == "0"
+    }
+}
+
+test "quit timer implies shutdown only for nonnegative delays" {
+    provide { std.sys.SystemFs, std.sys.Tty.Live } {
+        assert parse_test_args(["-q0", "localhost", "80"])?.shutdown
+        assert !parse_test_args(["-q-2", "localhost", "80"])?.shutdown
+    }
+}
+
+test "class selection accepts DSCP, decimal and hexadecimal spellings" {
+    assert traffic_class("ef")? == 184
+    assert traffic_class("0xb8")? == 184
+    assert traffic_class("184")? == 184
+    assert traffic_class("af43")? == 152
+}
+
+test "address and transport conflicts are rejected" {
+    provide { std.sys.SystemFs, std.sys.Tty.Live } {
+        let bad: Option<Options> = try parse_test_args(["-lu", "-x", "proxy", "80"])
+        assert bad is .None
+        let local: Option<Options> = try parse_test_args(["-UF", "/tmp/socket"])
+        assert local is .None
+        let missing: Option<Options> = try parse_test_args(["-l"])
+        assert missing is .None
+    }
 }

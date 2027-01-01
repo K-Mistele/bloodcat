@@ -1,0 +1,95 @@
+namespace bloodcat
+
+priv const SCM_RIGHTS: i32 = 1
+
+// Linux LP64: one iovec followed by a cmsghdr, one int and CMSG_SPACE padding.
+@derive(Copy)
+@repr(C)
+priv struct PassData {
+    base: u64,
+    len: u64,
+    cmsg_len: u64,
+    level: i32,
+    kind: i32,
+    fd: i32,
+    padding: u32,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct PassMessage {
+    name: u64,
+    namelen: u32,
+    name_pad: u32,
+    iov: u64,
+    iovlen: u64,
+    control: u64,
+    controllen: u64,
+    flags: i32,
+    flags_pad: u32,
+}
+
+priv extern service FdPass {
+    fn malloc(size: u64) -> Option<std.ffi.MutPtr<PassData>> = "malloc"
+    fn free(data: std.ffi.MutPtr<PassData>) = "free"
+    fn memcpy(dst: std.ffi.MutPtr<PassData>, src: PassData, size: u64) -> std.ffi.MutPtr<PassData> = "memcpy"
+    fn sendmsg(fd: i32, msg: PassMessage, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+}
+
+priv fn pass_fd(socket: std.os.Fd) needs { FdPass, std.os.Libc } fails { std.sys.IoError } {
+    if !std.os.linux() || std.mem.size_of<Box<u8>>() != 8 {
+        fail std.sys.io_of(std.os.ENOTSUP, "sendmsg")
+    }
+    std.os.set_nonblocking(socket) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "sendmsg"),
+    }
+
+    // Blood lends a record to one C call. Keep both nested pointers valid until sendmsg returns.
+    let size = std.mem.size_of<PassData>()
+    let .Some(data) = FdPass.malloc(size) else { fail std.sys.io_of(std.os.ENOMEM, "sendmsg") }
+    defer FdPass.free(data)
+    let control = std.mem.offset_of<PassData>("cmsg_len")
+    FdPass.memcpy(data, PassData {
+        base: c"".as_ptr(),
+        len: 1,
+        cmsg_len: std.mem.offset_of<PassData>("padding") - control,
+        level: std.os.SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        fd: socket.borrow().raw_fd(),
+        padding: 0,
+    }, size)
+    let msg = PassMessage {
+        name: 0,
+        namelen: 0,
+        name_pad: 0,
+        iov: data.raw(),
+        iovlen: 1,
+        control: data.raw() + control,
+        controllen: size - control,
+        flags: 0,
+        flags_pad: 0,
+    }
+    loop {
+        let sent = FdPass.sendmsg(1, msg, std.os.MSG_NOSIGNAL) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "sendmsg")
+            },
+        }
+        if sent != 1 { fail std.sys.io_of(std.os.EIO, "sendmsg") }
+        return
+    }
+}
+
+test "Linux LP64 sendmsg uses CMSG_LEN(4) = 20 and CMSG_SPACE(4) = 24" {
+    assert std.mem.size_of<PassMessage>() == 56
+    assert std.mem.offset_of<PassMessage>("iov") == 16
+    assert std.mem.offset_of<PassMessage>("control") == 32
+    assert std.mem.offset_of<PassMessage>("flags") == 48
+    let control = std.mem.offset_of<PassData>("cmsg_len")
+    assert std.mem.align_of<PassData>() == 8
+    assert control == 16
+    assert std.mem.offset_of<PassData>("fd") - control == 16
+    assert std.mem.offset_of<PassData>("padding") - control == 20
+    assert std.mem.size_of<PassData>() - control == 24
+}
