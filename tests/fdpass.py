@@ -1,4 +1,4 @@
-"""Check Linux -F with local sockets. Set BLOODCAT to run a reference binary."""
+"""Check -F with local sockets. Set BLOODCAT to run a different binary."""
 
 import os
 import socket
