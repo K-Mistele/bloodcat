@@ -1,0 +1,21 @@
+namespace bloodcat
+
+test "client accepts a hostname and the highest TCP port" {
+    let options = parse(["localhost", "65535"])
+    assert options is .Some
+}
+
+test "listener defaults to IPv4 loopback" {
+    let .Some(options) = parse(["-l", "1234"]) else { assert false; return }
+    assert options.host == "127.0.0.1"
+    assert options.mode is .Listen
+    assert options.port == 1234
+}
+
+test "bad ports and unsupported flags are rejected" {
+    for port in ["", "0", "-1", "65536", "+1", "23x", "18446744073709551616"] {
+        assert parse(["localhost", port.clone()]) is .None
+    }
+    assert parse(["-u", "1"]) is .None
+    assert parse(["-l"]) is .None
+}

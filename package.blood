@@ -1,0 +1,9 @@
+Package {
+    name: "bloodcat"
+    version: "0.1.0"
+    toolchain: "0.0.29"
+    entry: "bloodcat.main"
+    caps: [.Env, .Net, .Stdio]
+    // POSIX poll supports redirected regular files, unlike Linux epoll.
+    ffi: Ffi {}
+}

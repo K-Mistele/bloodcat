@@ -1,0 +1,93 @@
+namespace bloodcat
+
+priv const HELP: str = """
+Usage: bloodcat HOST PORT
+       bloodcat -l [HOST] PORT
+
+Connect to a TCP server or listen (-l) for one connection.
+The default listen address is 127.0.0.1. PORT must be 1 to 65535.
+Send stdin to the peer and copy received bytes to stdout.
+End stdin to finish sending. Exit when both directions reach EOF.
+"""
+
+@derive(Copy)
+priv enum Mode { Connect, Listen }
+
+priv struct Options {
+    mode: Mode,
+    host: str,
+    port: u16,
+}
+
+priv fn parse(args: [str]) -> Option<Options> {
+    let listen = args.len() > 0 && args[0] == "-l"
+    if args.len() != 2 && !(listen && args.len() == 3) { return .None }
+    let host = if listen && args.len() == 2 { "127.0.0.1" } else { args[args.len() - 2].clone() }
+    if host.is_empty() || host.starts_with("-") { return .None }
+    let text = args[args.len() - 1]
+    let port = std.num.parse_u16(text) ?? 0
+    if port == 0 || text.starts_with("+") { return .None }
+    .Some(Options { mode: if listen { .Listen } else { .Connect }, host, port })
+}
+
+priv fn open(mode: Mode, addresses: [std.sys.SocketAddr]) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let last = std.sys.io_of(std.os.EINVAL, "")
+    for address in addresses {
+        let socket = try {
+            match mode {
+                .Connect => std.sys.Net.connect(address, .None)?,
+                .Listen => std.sys.Net.listen(address, std.sys.ListenOptions {})?,
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                last = std.sys.IoError { kind, path }
+                continue
+            },
+        }
+        if mode is .Connect { return move socket }
+        defer std.sys.Net.close_quiet(move socket)
+        return std.sys.Net.accept(socket)?
+    }
+    fail move last
+}
+
+priv fn run(options: Options) needs { std.sys.Dns, std.sys.Net, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
+    let hosts = std.sys.Dns.resolve(options.host)?
+    let addresses = std.sys.SocketAddr.from_dns(hosts, options.port)?
+    let socket = open(options.mode, addresses)?
+    defer std.sys.Net.close_quiet(move socket)
+    relay(socket)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out_no_sigpipe(HELP) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bloodcat: ${kind.message()}")
+                return 1
+            },
+        }
+        return 0
+    }
+    let .Some(options) = parse(args) else {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    provide { std.os.Libc } {
+        run(options) catch {
+            std.sys.IoError { kind, path } => {
+                let target = if path.is_empty() { "${options.host}:${options.port}" } else { path }
+                std.sys.Stdio.eprintln("bloodcat: $target: ${kind.message()}")
+                return 1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("bloodcat: cannot resolve ${options.host}")
+                return 1
+            },
+        }
+    }
+    0
+}

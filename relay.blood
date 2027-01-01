@@ -1,0 +1,60 @@
+namespace bloodcat
+
+priv const CHUNK_SIZE: u64 = 16384
+
+priv fn relay(socket: std.os.Fd) needs { std.sys.Net, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(socket, true)?
+    let incoming = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let outgoing = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let sent: u64 = 0
+    let sending = true
+    let receiving = true
+    while sending || receiving {
+        // Keep at most one chunk queued while the peer's receive window is full.
+        let events: i16 = if receiving { std.os.POLLIN } else { 0 }
+        if sent < outgoing.len() { events = events | std.os.POLLOUT }
+        // A negative descriptor ignores hangups while only stdin can make progress.
+        let fds = if events == 0 {
+            std.os.poll_batch(-1, 0)
+        } else {
+            std.os.poll_batch_fd(socket.borrow(), events)
+        }
+        let read_input = sending && sent == outgoing.len()
+        if read_input {
+            fds.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 }
+        }
+        let count: u64 = if read_input { 2 } else { 1 }
+        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), -1) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.sys.io_of(code, "poll")
+            },
+        }
+        let ready = fds.items[0].revents
+        if receiving && (ready & (std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR)) != 0 {
+            incoming.clear()
+            match (try std.sys.Net.recv_upto(socket, mut incoming, CHUNK_SIZE)) {
+                .Ok(0) => receiving = false,
+                .Ok(_) => std.sys.Stdio.write_out_no_sigpipe(incoming)?,
+                .Err(error) if error.kind is .WouldBlock => (),
+                .Err(error) => fail error,
+            }
+        }
+        if sent < outgoing.len() && (ready & (std.os.POLLOUT | std.os.POLLHUP | std.os.POLLERR)) != 0 {
+            match (try std.sys.Net.send_from(socket, outgoing, sent)) {
+                .Ok(size) => sent += size,
+                .Err(error) if error.kind is .WouldBlock => (),
+                .Err(error) => fail error,
+            }
+        }
+        if read_input && fds.items[1].revents != 0 {
+            outgoing.clear()
+            sent = 0
+            if std.sys.Stdio.read_in_max(mut outgoing, CHUNK_SIZE)? == 0 {
+                std.sys.Net.shutdown_write(socket)?
+                sending = false
+            }
+        }
+    }
+}
