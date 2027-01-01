@@ -9,13 +9,30 @@ priv fn probe_udp(socket: std.os.Fd, timeout_ms: i32) -> bool needs { std.sys.Cl
     true
 }
 
+priv fn open_socket(domain: i32, kind: i32) -> std.os.Fd needs { std.os.Libc }
+    fails { std.os.Errno } {
+    let raw = std.os.Libc.socket(domain, kind | std.os.SOCK_CLOEXEC, 0)?
+    let socket = std.os.from_raw(raw)
+    errdefer std.os.close_quiet(move socket)
+    // Darwin has no SOCK_CLOEXEC and Blood's Net.send relies on SO_NOSIGPIPE there.
+    if std.os.macos() {
+        std.sys.close_on_exec(raw)?
+        std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+    }
+    move socket
+}
+
 priv fn ip_socket(o: Options, address: std.sys.SocketAddr) -> std.os.Fd needs { std.os.Libc }
     fails { std.os.Errno } {
     let domain = if address.is_v4() { std.os.AF_INET } else { std.os.AF_INET6 }
     let kind: i32 = if o.udp { std.os.SOCK_DGRAM } else if o.dccp { 6 } else { std.os.SOCK_STREAM }
-    let raw = std.os.Libc.socket(domain, kind | std.os.SOCK_CLOEXEC, 0)?
-    std.os.from_raw(raw)
+    open_socket(domain, kind)?
 }
+
+priv const IP_TTL: i32 = if std.os.macos() { 4 } else { 2 }
+priv const IP_TOS: i32 = if std.os.macos() { 3 } else { 1 }
+priv const IPV6_UNICAST_HOPS: i32 = if std.os.macos() { 4 } else { 16 }
+priv const IPV6_TCLASS: i32 = if std.os.macos() { 36 } else { 67 }
 
 priv fn configure(socket: std.os.Fd, o: Options, v6: bool) needs { std.os.Libc }
     fails { std.os.Errno, Failure } {
@@ -27,15 +44,14 @@ priv fn configure(socket: std.os.Fd, o: Options, v6: bool) needs { std.os.Libc }
     if o.broadcast { std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_BROADCAST, 1)? }
     if o.receive_buffer > 0 { std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_RCVBUF, o.receive_buffer)? }
     if o.send_buffer > 0 { std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_SNDBUF, o.send_buffer)? }
-    // Linux IPPROTO_IP / IPPROTO_IPV6 use different numbers for the corresponding options.
-    let level: i32 = if v6 { 41 } else { 0 }
+    let level: i32 = if v6 { std.os.IPPROTO_IPV6 } else { 0 }
     if o.ttl >= 0 {
-        std.os.set_option(socket, level, if v6 { 16 } else { 2 }, o.ttl) catch {
+        std.os.set_option(socket, level, if v6 { IPV6_UNICAST_HOPS } else { IP_TTL }, o.ttl) catch {
             std.os.Errno { code } => fail Failure { message: "set IP TTL: ${(std.os.Errno { code }).message()}" },
         }
     }
     if o.min_ttl >= 0 { std.os.set_option(socket, level, if v6 { 73 } else { 21 }, o.min_ttl)? }
-    if o.tos >= 0 { std.os.set_option(socket, level, if v6 { 67 } else { 1 }, o.tos)? }
+    if o.tos >= 0 { std.os.set_option(socket, level, if v6 { IPV6_TCLASS } else { IP_TOS }, o.tos)? }
 }
 
 priv fn bind_ip(socket: std.os.Fd, address: std.sys.SocketAddr) needs { std.os.Libc }
