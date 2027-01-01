@@ -85,6 +85,8 @@ jobs:
   intel:
     name: Test cross-compiled binary on Intel macOS
     needs: [plan, build]
+    # A different platform's test failure shouldn't hide an Intel-specific failure.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: macos-15-intel
     timeout-minutes: 10
     env:
@@ -104,7 +106,7 @@ jobs:
 
   release:
     name: Attest and publish all four archives
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [plan, build, intel]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

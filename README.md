@@ -39,6 +39,8 @@ blood build -o ./bloodcat
 
 Help and diagnostics go to stderr. Stdout carries received bytes, except with `-F`, which passes a connected descriptor over a Unix socket.
 
+On macOS, collect the descriptor with `recvmsg` before closing the last copy of the sending control socket. Darwin can otherwise flush a socket that is still in transit. After collection, both directions of the transferred socket work independently of the Bloodcat process.
+
 ## Try it on loopback
 
 In one terminal, listen for a single TCP connection:
