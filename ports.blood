@@ -1,0 +1,67 @@
+namespace bloodcat
+
+priv fn service_name(port: u16, protocol: str) -> str needs { std.sys.Fs } {
+    let services = std.sys.Fs.read_text("/etc/services") ?? ""
+    let target = "$port/$protocol"
+    for line in services.lines() {
+        if !line.contains(target) { continue }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() >= 2 && fields[1] == target { return fields[0].clone() }
+    }
+    "*"
+}
+
+priv fn transport(o: Options) -> str {
+    if o.udp { "udp" } else if o.dccp { "dccp" } else { "tcp" }
+}
+
+priv fn service(text: str, protocol: str) -> Option<u16> needs { std.sys.Fs } {
+    let services = std.sys.Fs.read_text("/etc/services") ?? ""
+    for line in services.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 2 || fields[0].starts_with("#") { continue }
+        if !fields[1].ends_with("/$protocol") { continue }
+        for field in fields {
+            if field.starts_with("#") { break }
+            if field == text {
+                let end = fields[1].len() - protocol.len() - 1
+                return try std.num.parse_u16(fields[1][0..end])
+            }
+        }
+    }
+    .None
+}
+
+priv fn service_port(text: str, protocol: str) -> u16 needs { std.sys.Fs } fails { Failure } {
+    let value: Option<u64> = try std.num.parse_u64(text)
+    if value is .Some(number) { return (number % 65536).to_u16() }
+    if service(text, protocol) is .Some(port) { return port }
+    fail Failure { message: "getaddrinfo: Servname not supported for ai_socktype" }
+}
+
+priv fn port_list(o: Options) -> Vec<u16> needs { std.sys.Fs, std.sys.Random } fails { Failure, std.os.Errno } {
+    let protocol = transport(o)
+    let ports: Vec<u16> = []
+    for word in o.ports {
+        if o.listen { return [service_port(word, protocol)?] }
+        let dash = word.find("-") ?? word.len()
+        if word.is_empty() || word.byte(0) < '0' || word.byte(0) > '9' {
+            if service(word, protocol) is .Some(port) {
+                ports.push(port)
+                continue
+            }
+            ports.push(number(word, "port number", 1, 65535)?.to_u16())
+        } else if dash == word.len() {
+            ports.push(number(word, "port number", 1, 65535)?.to_u16())
+        } else {
+            let b = number(word[dash + 1..word.len()], "port number", 1, 65535)?
+            let a = number(word[0..dash], "port number", 1, 65535)?
+            for port in std.num.min(a, b)..=std.num.max(a, b) { ports.push(port.to_u16()) }
+        }
+    }
+    if o.randomize {
+        let rng = std.rand.seeded(std.rand.below(std.rand.Bound(std.u64.MAX))?)
+        rng.shuffle(mut ports.items.slice_mut(0, ports.len()))
+    }
+    move ports
+}

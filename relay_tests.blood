@@ -1,0 +1,21 @@
+namespace bloodcat
+
+test "CRLF preserves an existing pair split between chunks" {
+    let output = std.bytes.Bytes.new()
+    let cr = false
+    for part in ["a\nb\r", "\nc\n"] {
+        let cursor: u64 = 0
+        while cursor < part.len() {
+            next_line(part, mut cursor, mut output, true, mut cr)
+        }
+    }
+    assert output.to_str()? == "a\r\nb\r\nc\r\n"
+}
+
+test "Telnet negotiation sends refusals without echoing the payload" {
+    let output = std.bytes.Bytes.new()
+    let request: Vec<u8> = [255, 251, 1, 65, 255, 253, 3]
+    let expected: Vec<u8> = [255, 254, 1, 255, 252, 3]
+    telnet_reply(request, mut output)
+    assert output.view_of().to_vec() == expected
+}

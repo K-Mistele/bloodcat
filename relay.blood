@@ -2,59 +2,135 @@ namespace bloodcat
 
 priv const CHUNK_SIZE: u64 = 16384
 
-priv fn relay(socket: std.os.Fd) needs { std.sys.Net, std.sys.Stdio, std.os.Libc }
+priv fn next_line(input: [u8], mut cursor: u64, mut output: std.bytes.Bytes, crlf: bool, mut cr: bool) -> bool {
+    let end = std.bytes.find_byte(input, cursor, input.len(), '\n')
+    let preceded = if end == cursor { cr } else { input[end - 1] == '\r' }
+    if end < input.len() && crlf && !preceded {
+        // Debian issues separate writes for the prefix and inserted CRLF.
+        // The boundary is visible to datagram receivers.
+        if end > cursor {
+            output.push_bytes(input[cursor..end])
+            cursor = end
+            cr = false
+            return false
+        }
+        output.push_byte('\r')
+    }
+    let stop = if end < input.len() { end + 1 } else { end }
+    output.push_bytes(input[cursor..stop])
+    cr = input[stop - 1] == '\r'
+    cursor = stop
+    true
+}
+
+priv fn telnet_reply(input: [u8], mut output: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i + 2 < input.len() {
+        if input[i] == 255 && input[i + 1] >= 251 && input[i + 1] <= 254 {
+            output.push_byte(255)
+            output.push_byte(if input[i + 1] <= 252 { 254 } else { 252 })
+            output.push_byte(input[i + 2])
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn relay(socket: std.os.Fd, o: Options) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc }
     fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(socket, true)?
     let incoming = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
     let outgoing = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let current = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    let delay = false
     let sent: u64 = 0
-    let sending = true
+    let written: u64 = 0
+    let packets: i32 = 0
+    let sending = !o.detach
     let receiving = true
-    while sending || receiving {
-        // Keep at most one chunk queued while the peer's receive window is full.
-        let events: i16 = if receiving { std.os.POLLIN } else { 0 }
-        if sent < outgoing.len() { events = events | std.os.POLLOUT }
-        // A negative descriptor ignores hangups while only stdin can make progress.
+    let write_closed = false
+    let cr = false
+    while sending || receiving || sent < outgoing.len() || written < incoming.len() {
+        if sent == outgoing.len() {
+            outgoing.clear()
+            sent = 0
+            if delay && o.interval > 0 {
+                std.time.sleep(std.time.seconds(o.interval))
+                delay = false
+            }
+            if cursor < current.len() && sending {
+                delay = next_line(current, mut cursor, mut outgoing, o.crlf, mut cr)
+            }
+        }
+        let write_output = written < incoming.len()
+        let read_peer = receiving && !write_output && (!o.telnet || outgoing.is_empty())
+        let events: i16 = if read_peer { std.os.POLLIN } else { 0 }
+        if !outgoing.is_empty() { events = events | std.os.POLLOUT }
         let fds = if events == 0 {
             std.os.poll_batch(-1, 0)
         } else {
             std.os.poll_batch_fd(socket.borrow(), events)
         }
-        let read_input = sending && sent == outgoing.len()
-        if read_input {
-            fds.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 }
-        }
-        let count: u64 = if read_input { 2 } else { 1 }
-        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), -1) catch {
+        // Apply backpressure to stdin while the previous chunk is still draining.
+        let read_input = sending && outgoing.is_empty()
+        fds.items[1] = std.os.PollFd { fd: if read_input { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        fds.items[2] = std.os.PollFd { fd: if write_output { 1 } else { -1 }, events: std.os.POLLOUT, revents: 0 }
+        let result = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(3), o.timeout_ms) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 fail std.sys.io_of(code, "poll")
             },
         }
+        if result == 0 { return }
+        if write_output && fds.items[2].revents != 0 {
+            // POLLOUT guarantees room for PIPE_BUF, not a full network chunk.
+            let end = std.num.min(written + 4096, incoming.len())
+            std.sys.Stdio.write_out_no_sigpipe(incoming.view_of()[written..end])?
+            written = end
+            if written == incoming.len() && o.limit > 0 && packets == o.limit { return }
+        }
         let ready = fds.items[0].revents
-        if receiving && (ready & (std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR)) != 0 {
+        if read_peer && (ready & (std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR)) != 0 {
             incoming.clear()
+            written = 0
             match (try std.sys.Net.recv_upto(socket, mut incoming, CHUNK_SIZE)) {
                 .Ok(0) => receiving = false,
-                .Ok(_) => std.sys.Stdio.write_out_no_sigpipe(incoming)?,
+                .Ok(_) => {
+                    if o.telnet && !write_closed { telnet_reply(incoming, mut outgoing) }
+                    if o.limit > 0 { packets += 1 }
+                },
                 .Err(error) if error.kind is .WouldBlock => (),
-                .Err(error) => fail error,
+                .Err(_) => receiving = false,
             }
         }
         if sent < outgoing.len() && (ready & (std.os.POLLOUT | std.os.POLLHUP | std.os.POLLERR)) != 0 {
             match (try std.sys.Net.send_from(socket, outgoing, sent)) {
                 .Ok(size) => sent += size,
                 .Err(error) if error.kind is .WouldBlock => (),
-                .Err(error) => fail error,
+                .Err(_) => {
+                    outgoing.clear()
+                    sent = 0
+                    sending = false
+                },
             }
         }
         if read_input && fds.items[1].revents != 0 {
-            outgoing.clear()
-            sent = 0
-            if std.sys.Stdio.read_in_max(mut outgoing, CHUNK_SIZE)? == 0 {
-                std.sys.Net.shutdown_write(socket)?
-                sending = false
+            let size = if o.crlf || o.interval > 0 {
+                current.clear()
+                cursor = 0
+                std.sys.Stdio.read_in_max(mut current, CHUNK_SIZE)?
+            } else {
+                std.sys.Stdio.read_in_max(mut outgoing, CHUNK_SIZE)?
             }
+            if size == 0 { sending = false }
+        }
+        if !sending && sent == outgoing.len() && o.shutdown && !o.detach && !write_closed {
+            std.sys.Net.shutdown_write(socket) ?? ()
+            write_closed = true
+            if o.udp && o.quit >= 0 { receiving = false }
         }
     }
+    if o.quit > 0 { std.time.sleep(std.time.seconds(o.quit.to_i64())) }
 }

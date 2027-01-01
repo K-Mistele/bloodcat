@@ -1,0 +1,139 @@
+namespace bloodcat
+
+priv fn probe_udp(socket: std.os.Fd, timeout_ms: i32) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let seconds: i32 = if timeout_ms < 0 { 3 } else { timeout_ms / 1000 }
+    for i in 0..seconds + 2 {
+        if i >= 2 { std.time.sleep(std.time.seconds(1)) }
+        if (try std.sys.Net.send(socket, "X")) is .Err { return false }
+    }
+    true
+}
+
+priv fn ip_socket(o: Options, address: std.sys.SocketAddr) -> std.os.Fd needs { std.os.Libc }
+    fails { std.os.Errno } {
+    let domain = if address.is_v4() { std.os.AF_INET } else { std.os.AF_INET6 }
+    let kind: i32 = if o.udp { std.os.SOCK_DGRAM } else if o.dccp { 6 } else { std.os.SOCK_STREAM }
+    let raw = std.os.Libc.socket(domain, kind | std.os.SOCK_CLOEXEC, 0)?
+    std.os.from_raw(raw)
+}
+
+priv fn configure(socket: std.os.Fd, o: Options, v6: bool) needs { std.os.Libc }
+    fails { std.os.Errno, Failure } {
+    if o.listen {
+        std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+    }
+    if o.debug { std.os.set_option(socket, std.os.SOL_SOCKET, 1, 1)? }
+    if o.broadcast { std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_BROADCAST, 1)? }
+    if o.receive_buffer > 0 { std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_RCVBUF, o.receive_buffer)? }
+    if o.send_buffer > 0 { std.os.set_option(socket, std.os.SOL_SOCKET, std.os.SO_SNDBUF, o.send_buffer)? }
+    // Linux IPPROTO_IP / IPPROTO_IPV6 use different numbers for the corresponding options.
+    let level: i32 = if v6 { 41 } else { 0 }
+    if o.ttl >= 0 {
+        std.os.set_option(socket, level, if v6 { 16 } else { 2 }, o.ttl) catch {
+            std.os.Errno { code } => fail Failure { message: "set IP TTL: ${(std.os.Errno { code }).message()}" },
+        }
+    }
+    if o.min_ttl >= 0 { std.os.set_option(socket, level, if v6 { 73 } else { 21 }, o.min_ttl)? }
+    if o.tos >= 0 { std.os.set_option(socket, level, if v6 { 67 } else { 1 }, o.tos)? }
+}
+
+priv fn bind_ip(socket: std.os.Fd, address: std.sys.SocketAddr) needs { std.os.Libc }
+    fails { std.os.Errno } {
+    let (addr, length) = std.os.sockaddr_encode(address)
+    let _ = std.os.Libc.bind(socket.borrow().raw_fd(), addr, length)?
+}
+
+priv fn connect_ip(socket: std.os.Fd, address: std.sys.SocketAddr, timeout_ms: i32)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if timeout_ms < 0 { return std.os.connect_fd(socket, address)? }
+    std.os.set_nonblocking(socket)?
+    let (addr, length) = std.os.sockaddr_encode(address)
+    let _: i32 = std.os.Libc.connect(socket.borrow().raw_fd(), addr, length) catch {
+        std.os.Errno { code } => {
+            if code != std.os.EINPROGRESS { fail std.os.Errno { code } }
+            let fds = std.os.poll_batch_fd(socket.borrow(), std.os.POLLOUT)
+            if std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), timeout_ms)? == 0 {
+                fail std.os.Errno { code: std.os.ETIMEDOUT }
+            }
+            let error = std.os.get_option(socket, std.os.SOL_SOCKET, std.os.SO_ERROR)?
+            if error != 0 { fail std.os.Errno { code: error } }
+            0
+        },
+    }
+    std.os.fcntl_nonblocking(socket.borrow().raw_fd(), false)?
+}
+
+priv fn bind_source(socket: std.os.Fd, o: Options, dest: std.sys.SocketAddr)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Dns } fails { Failure } {
+    let port: u16 = if o.source_port.is_empty() { 0 } else { service_port(o.source_port, transport(o))? }
+    let family: Family = if dest.is_v4() { .V4 } else { .V6 }
+    let sources = resolve(o.source, port, family, o.numeric, false)?
+    bind_ip(socket, sources[0]) catch {
+        std.os.Errno { code } => fail Failure { message: "bind failed: ${(std.os.Errno { code }).message()}" },
+    }
+}
+
+priv fn set_signature(socket: std.os.Fd, address: std.sys.SocketAddr, key: [u8])
+    needs { Native } fails { std.os.Errno } {
+    // Linux tcp_md5sig is a sockaddr_storage, 8 bytes of metadata and an 80-byte key.
+    let (addr, _) = std.os.sockaddr_encode(address)
+    let option = std.bytes.Bytes.with_capacity(216)
+    defer option.zeroize()
+    option.push_byte(addr.len)
+    option.push_byte(addr.family)
+    option.push_u16_le(addr.port)
+    option.push_u32_le(addr.addr)
+    option.push_bytes(addr.zero)
+    option.push_u16_le(0)
+    option.push_u16_le(key.len().to_u16())
+    option.push_u32_le(0)
+    option.push_bytes(key)
+    option.resize(216, 0)
+    let _ = Native.set_bytes(socket.borrow().raw_fd(), std.os.IPPROTO_TCP, 14, option, 216)?
+}
+
+priv fn dial(o: Options, host: str, port: u16, key: [u8]) -> std.os.Fd
+    needs { std.sys.Dns, std.sys.Net, std.sys.Stdio, std.os.Libc, std.sys.Fs, Native }
+    fails { Failure, std.os.Errno } {
+    let addresses = resolve(host, port, o.family, o.numeric, true)?
+    for address in addresses {
+        let socket = ip_socket(o, address) catch {
+            std.os.Errno { .. } => continue,
+        }
+        errdefer std.sys.Net.close_quiet(move socket)
+        if !o.source_port.is_empty() || !o.source.is_empty() { bind_source(socket, o, address)? }
+        configure(socket, o, address.is_v6())?
+        if o.signed { set_signature(socket, address, key)? }
+        connect_ip(socket, address, o.timeout_ms) catch {
+            std.os.Errno { code } => {
+                std.sys.Net.close_quiet(move socket)
+                if o.verbose {
+                    let reason = (std.os.Errno { code }).message()
+                    std.sys.Stdio.eprintln("${o.name}: connect to $host port $port (${transport(o)}) failed: $reason")
+                }
+                continue
+            },
+        }
+        return move socket
+    }
+    fail Failure { message: "" }
+}
+
+priv fn dial_proxy(options: Options, host: str, service: str, key: [u8]) -> std.os.Fd
+    needs { std.sys.Dns, std.sys.Net, std.sys.Stdio, std.os.Libc, std.sys.Fs, Native }
+    fails { std.sys.IoError } {
+    try {
+        let port = service_port(service, "tcp")?
+        return dial(options, host, port, key)?
+    } catch {
+        Failure { message } => {
+            if !message.is_empty() { std.sys.Stdio.eprintln("${options.name}: $message") }
+            fail std.sys.io_of(std.os.EIO, "")
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("${options.name}: ${(std.os.Errno { code }).message()}")
+            fail std.sys.io_of(code, "")
+        },
+    }
+}

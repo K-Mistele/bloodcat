@@ -1,0 +1,242 @@
+namespace bloodcat
+
+priv const USAGE: str = """
+usage: nc [-46CDdFhklNnrStUuvZz] [-I length] [-i interval] [-M ttl]
+	  [-m minttl] [-O length] [-P proxy_username] [-p source_port]
+	  [-q seconds] [-s sourceaddr] [-T keyword] [-V rtable] [-W recvlimit]
+	  [-w timeout] [-X proxy_protocol] [-x proxy_address[:port]]
+	  [destination] [port]
+"""
+
+priv const HELP: str = """
+Bloodcat (Debian netcat-openbsd 1.229-1 interface)
+"""
+
+priv const FLAGS: str = """
+  -4 / -6     IPv4 / IPv6 only       -U          Unix socket (use @ for abstract)
+  -u          Datagram mode          -Z          DCCP
+  -l          Listen                 -k          Keep listening
+  -s address  Source or bind address -p port     Source or bind port
+  -n          Numeric addresses      -v          Verbose diagnostics
+  -r          Shuffle ports          -z          Check ports without relaying
+  -N          Half-close on EOF      -q seconds  Quit after stdin EOF plus delay
+  -d          Ignore stdin           -C          Convert LF to CRLF
+  -t          Reject Telnet options  -F          Pass connected descriptor on stdout
+  -w seconds  Connect/idle timeout   -i seconds  Delay I/O
+  -W count    Receive limit          -b          Permit broadcast
+  -I bytes    Receive buffer         -O bytes    Send buffer
+  -M ttl      Set packet TTL         -m minttl   Minimum incoming TTL
+  -T class    IP TOS/traffic class   -D          Socket debugging
+  -S          TCP MD5 signature      -V table    Routing table (unsupported on Linux)
+  -X protocol 4, 5, or connect       -x addr[:port]  Use proxy
+  -P user     Proxy username         -h          Help
+Ports may be service names, numbers, or inclusive ranges (lo-hi).
+"""
+
+@derive(Copy)
+priv enum Family { Any, V4, V6, Unix }
+
+priv struct Options {
+    name: str = "bloodcat",
+    family: Family = .Any,
+    host: str = "",
+    ports: Vec<str> = [],
+    listen: bool = false,
+    keep: bool = false,
+    udp: bool = false,
+    dccp: bool = false,
+    verbose: bool = false,
+    numeric: bool = false,
+    scan: bool = false,
+    randomize: bool = false,
+    broadcast: bool = false,
+    debug: bool = false,
+    signed: bool = false,
+    crlf: bool = false,
+    telnet: bool = false,
+    detach: bool = false,
+    pass_fd: bool = false,
+    shutdown: bool = false,
+    source: str = "",
+    source_port: str = "",
+    proxy: str = "",
+    protocol: str = "5",
+    username: str = "",
+    receive_buffer: i32 = 0,
+    send_buffer: i32 = 0,
+    ttl: i32 = -1,
+    min_ttl: i32 = -1,
+    tos: i32 = -1,
+    interval: i64 = 0,
+    quit: i32 = -1,
+    timeout_ms: i32 = -1,
+    limit: i32 = 0,
+}
+
+priv struct Failure { message: str }
+priv struct Usage { reason: str = "" }
+@derive(Copy)
+priv struct Help {}
+
+priv fn number(text: str, label: str, low: i64, high: i64) -> i64 fails { Failure } {
+    let value = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => {
+            if label == "ttl" || label == "minttl" { fail Failure { message: "$label is invalid" } }
+            fail Failure { message: "$label invalid: $text" }
+        },
+        std.Overflow => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX },
+    }
+    if value < low || value > high {
+        let why = if value < low { "too small" } else { "too large" }
+        if label == "ttl" || label == "minttl" { fail Failure { message: "$label is $why" } }
+        fail Failure { message: "$label $why: $text" }
+    }
+    value
+}
+
+priv fn traffic_class(text: str) -> i32 fails { Failure } {
+    let value: u64 = match text {
+        "critical" => 160, "inetcontrol" => 192, "netcontrol" => 224,
+        "lowcost" => 2, "lowdelay" => 16, "throughput" => 8, "reliability" => 4, "ef" => 184,
+        _ => {
+            if text.len() == 3 && text.starts_with("cs") && text.byte(2) >= '0' && text.byte(2) <= '7' {
+                return (text.byte(2) - '0').to_i32() * 32
+            }
+            if text.len() == 4 && text.starts_with("af") && text.byte(2) >= '1' && text.byte(2) <= '4'
+                && text.byte(3) >= '1' && text.byte(3) <= '3' {
+                return (text.byte(2) - '0').to_i32() * 32 + (text.byte(3) - '0').to_i32() * 8
+            }
+            if text.starts_with("0x") {
+                std.num.parse_u64_radix(text[2..text.len()], 16) ?? 256
+            } else {
+                std.num.parse_u64(text) ?? 256
+            }
+        },
+    }
+    if value > 255 { fail Failure { message: "illegal tos value $text" } }
+    value.to_i32()
+}
+
+priv fn flag(mut o: Options, key: str, arg: str) fails { Failure, Usage, Help } {
+    match key {
+        "4" => o.family = .V4,
+        "6" => o.family = .V6,
+        "U" => o.family = .Unix,
+        "u" => o.udp = true,
+        "Z" => o.dccp = true,
+        "l" => o.listen = true,
+        "k" => o.keep = true,
+        "n" => o.numeric = true,
+        "v" => o.verbose = true,
+        "z" => o.scan = true,
+        "r" => o.randomize = true,
+        "b" => o.broadcast = true,
+        "C" => o.crlf = true,
+        "D" => o.debug = true,
+        "d" => o.detach = true,
+        "F" => o.pass_fd = true,
+        "N" => o.shutdown = true,
+        "t" => o.telnet = true,
+        "h" => fail Help {},
+        "V" => fail Failure { message: "no alternate routing table support available" },
+        "S" => o.signed = true,
+        "I" => o.receive_buffer = number(arg, "TCP receive window", 1, 1073741824)?.to_i32(),
+        "O" => o.send_buffer = number(arg, "TCP send window", 1, 1073741824)?.to_i32(),
+        "i" => o.interval = number(arg, "interval", 0, 4294967295)?,
+        "M" => o.ttl = number(arg, "ttl", 0, 255)?.to_i32(),
+        "m" => o.min_ttl = number(arg, "minttl", 0, 255)?.to_i32(),
+        "s" => o.source = arg.clone(),
+        "p" => o.source_port = arg.clone(),
+        "P" => o.username = arg.clone(),
+        "T" => o.tos = traffic_class(arg)?,
+        "W" => o.limit = number(arg, "receive limit", 1, 2147483647)?.to_i32(),
+        "w" => o.timeout_ms = number(arg, "timeout", 0, 2147483)?.to_i32() * 1000,
+        "q" => {
+            o.quit = number(arg, "quit timer", -2147483648, 2147483647)?.to_i32()
+            if o.quit >= 0 { o.shutdown = true }
+        },
+        "X" => {
+            o.protocol = std.text.ascii_lower_str(arg)
+            if o.protocol != "4" && o.protocol != "5" && o.protocol != "connect" {
+                fail Failure { message: "unsupported proxy protocol" }
+            }
+        },
+        "x" => o.proxy = arg.clone(),
+        _ => fail Usage { reason: "invalid option -- '$key'" },
+    }
+}
+
+priv fn parse(args: [str], mut signature: std.bytes.Bytes) -> Options
+    needs { std.sys.Fs, std.sys.Tty } fails { Failure, Usage, Help } {
+    let o = Options {}
+    let words: Vec<str> = []
+    let i: u64 = 0
+    let options = true
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        if options && word == "--" {
+            options = false
+            continue
+        }
+        if !options || !word.starts_with("-") || word.len() == 1 {
+            words.push(word.clone())
+            continue
+        }
+        let at: u64 = 1
+        while at < word.len() {
+            if word.byte(at) >= 128 { fail Usage { reason: "invalid option" } }
+            let key = word[at..at + 1].clone()
+            at += 1
+            if "IiMmOPpqsTVWwXx".contains(key) {
+                if at < word.len() {
+                    flag(mut o, key, word[at..word.len()].clone())?
+                } else {
+                    if i >= args.len() { fail Usage { reason: "option requires an argument -- '$key'" } }
+                    flag(mut o, key, args[i].clone())?
+                    i += 1
+                }
+                break
+            }
+            flag(mut o, key, "")?
+            if key == "S" {
+                signature.truncate_zeroize(0)
+                read_password("TCP MD5SIG password: ", mut signature, 80) catch {
+                    _ => fail Failure { message: "Unable to read TCP MD5SIG password" },
+                }
+            }
+        }
+    }
+    let unix = o.family is .Unix
+    let source = !o.source.is_empty() || !o.source_port.is_empty()
+    if o.listen {
+        if words.len() > 2 || (source && !words.is_empty()) { fail Usage {} }
+        if source {
+            o.host = o.source.clone()
+            if !o.source_port.is_empty() { o.ports.push(o.source_port.clone()) }
+        } else {
+            if words.len() == 2 || (unix && words.len() == 1) { o.host = words[0].clone() }
+            if words.len() == 2 || (!unix && words.len() == 1) { o.ports.push(words[words.len() - 1].clone()) }
+        }
+    } else {
+        if words.is_empty() || (words.len() == 1 && source && !(unix && o.udp && o.source_port.is_empty())) { fail Usage {} }
+        o.host = words[0].clone()
+        for j in 1..words.len() { o.ports.push(words[j].clone()) }
+    }
+    if unix {
+        if !o.ports.is_empty() { fail Failure { message: "cannot use port with -U" } }
+        if o.host.is_empty() { fail Failure { message: "missing socket pathname" } }
+        if o.pass_fd { fail Failure { message: "cannot use -F and -U" } }
+        if o.dccp { fail Failure { message: "cannot use -Z and -U" } }
+    } else if o.ports.is_empty() { fail Failure { message: "missing port number" } }
+    if o.keep && !o.listen { fail Failure { message: "must use -l with -k" } }
+    if o.scan && o.listen { fail Failure { message: "cannot use -z and -l" } }
+    if !o.proxy.is_empty() {
+        if o.udp { fail Failure { message: "no proxy support for UDP mode" } }
+        if o.dccp { fail Failure { message: "no proxy support for DCCP mode" } }
+        if o.listen { fail Failure { message: "no proxy support for listen" } }
+        if unix { fail Failure { message: "no proxy support for unix sockets" } }
+        if !o.source.is_empty() { fail Failure { message: "no proxy support for local source address" } }
+    }
+    move o
+}

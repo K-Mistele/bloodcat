@@ -1,93 +1,83 @@
 namespace bloodcat
 
-priv const HELP: str = """
-Usage: bloodcat HOST PORT
-       bloodcat -l [HOST] PORT
-
-Connect to a TCP server or listen (-l) for one connection.
-The default listen address is 127.0.0.1. PORT must be 1 to 65535.
-Send stdin to the peer and copy received bytes to stdout.
-End stdin to finish sending. Exit when both directions reach EOF.
-"""
-
-@derive(Copy)
-priv enum Mode { Connect, Listen }
-
-priv struct Options {
-    mode: Mode,
-    host: str,
-    port: u16,
-}
-
-priv fn parse(args: [str]) -> Option<Options> {
-    let listen = args.len() > 0 && args[0] == "-l"
-    if args.len() != 2 && !(listen && args.len() == 3) { return .None }
-    let host = if listen && args.len() == 2 { "127.0.0.1" } else { args[args.len() - 2].clone() }
-    if host.is_empty() || host.starts_with("-") { return .None }
-    let text = args[args.len() - 1]
-    let port = std.num.parse_u16(text) ?? 0
-    if port == 0 || text.starts_with("+") { return .None }
-    .Some(Options { mode: if listen { .Listen } else { .Connect }, host, port })
-}
-
-priv fn open(mode: Mode, addresses: [std.sys.SocketAddr]) -> std.os.Fd
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    let last = std.sys.io_of(std.os.EINVAL, "")
-    for address in addresses {
-        let socket = try {
-            match mode {
-                .Connect => std.sys.Net.connect(address, .None)?,
-                .Listen => std.sys.Net.listen(address, std.sys.ListenOptions {})?,
-            }
-        } catch {
-            std.sys.IoError { kind, path } => {
-                last = std.sys.IoError { kind, path }
-                continue
-            },
-        }
-        if mode is .Connect { return move socket }
-        defer std.sys.Net.close_quiet(move socket)
-        return std.sys.Net.accept(socket)?
-    }
-    fail move last
-}
-
-priv fn run(options: Options) needs { std.sys.Dns, std.sys.Net, std.sys.Stdio, std.os.Libc }
-    fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
-    let hosts = std.sys.Dns.resolve(options.host)?
-    let addresses = std.sys.SocketAddr.from_dns(hosts, options.port)?
-    let socket = open(options.mode, addresses)?
-    defer std.sys.Net.close_quiet(move socket)
-    relay(socket)?
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        std.sys.Stdio.write_out_no_sigpipe(HELP) catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("bloodcat: ${kind.message()}")
-                return 1
-            },
-        }
+priv fn run(o: Options, key: [u8]) -> u8 needs {
+    std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock,
+    std.sys.Random, std.os.Libc, Native, FdPass,
+} fails { Failure, std.os.Errno, std.sys.IoError } {
+    if o.family is .Unix { return unix_session(o)? }
+    let ports = port_list(o)?
+    if o.listen {
+        listen_ip(o, ports[0], key)?
         return 0
     }
-    let .Some(options) = parse(args) else {
-        std.sys.Stdio.eprintln(HELP)
-        return 2
+    let success = false
+    for port in ports {
+        let socket = if o.proxy.is_empty() {
+            dial(o, o.host, port, key) catch {
+                Failure { message } => {
+                    if message.is_empty() { continue }
+                    fail Failure { message }
+                },
+                _ => ?,
+            }
+        } else {
+            proxy_connect(o, port, key) catch { std.sys.IoError { .. } => continue }
+        }
+        defer std.sys.Net.close_quiet(move socket)
+        if o.udp && o.scan && !probe_udp(socket, o.timeout_ms) { continue }
+        if (o.verbose && !o.udp) || o.scan {
+            let protocol = transport(o)
+            let service = if o.numeric { "*" } else { service_name(port, protocol) }
+            std.sys.Stdio.eprintln("Connection to ${o.host} $port port [$protocol/$service] succeeded!")
+        }
+        if o.pass_fd {
+            pass_fd(socket)?
+            return 0
+        }
+        success = true
+        if !o.scan { relay(socket, o)? }
     }
-    provide { std.os.Libc } {
-        run(options) catch {
-            std.sys.IoError { kind, path } => {
-                let target = if path.is_empty() { "${options.host}:${options.port}" } else { path }
-                std.sys.Stdio.eprintln("bloodcat: $target: ${kind.message()}")
-                return 1
+    if success { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Tty,
+} {
+    let program = if std.os.argv0_bytes() is .Some(bytes) { bytes.to_str() ?? "bloodcat" } else { "bloodcat" }
+    let name = std.path.file_name(program) ?? "bloodcat"
+    let key = std.bytes.Bytes.with_capacity(81)
+    defer key.zeroize()
+    let o = parse(std.os.args(), mut key) catch {
+        Help => {
+            std.sys.Stdio.eprintln("$HELP\n$USAGE\n$FLAGS")
+            return 0
+        },
+        Usage { reason } => {
+            if !reason.is_empty() { std.sys.Stdio.eprintln("$program: $reason") }
+            std.sys.Stdio.eprintln(USAGE)
+            return 1
+        },
+        Failure { message } => {
+            std.sys.Stdio.eprintln("$name: $message")
+            return 1
+        },
+    }
+    o.name = name.clone()
+    provide { std.os.Libc, Native, FdPass } {
+        run(o, key) catch {
+            Failure { message } => {
+                if !message.is_empty() { std.sys.Stdio.eprintln("$name: $message") }
+                1
             },
-            _ => {
-                std.sys.Stdio.eprintln("bloodcat: cannot resolve ${options.host}")
-                return 1
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("$name: ${(std.os.Errno { code }).message()}")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                let prefix = if path.is_empty() { "" } else { "$path: " }
+                std.sys.Stdio.eprintln("$name: $prefix${kind.message()}")
+                1
             },
         }
     }
-    0
 }

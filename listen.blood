@@ -1,0 +1,71 @@
+namespace bloodcat
+
+priv extern service Native {
+    fn recvfrom(fd: i32, mut bytes: [u8], flags: i32, mut peer: std.os.SockAddrIn, mut len: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn set_bytes(fd: i32, level: i32, option: i32, @ptr bytes: [u8], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn host_name(addr: std.os.SockAddrIn, len: u32, @ptr mut name: [u8], cap: u32, service: u64, size: u32, flags: i32) -> i32 = "getnameinfo"
+}
+
+priv fn announce(label: str, socket: std.os.Fd, peer: bool, o: Options)
+    needs { std.os.Libc, std.sys.Stdio, Native } fails { std.os.Errno } {
+    if !o.verbose { return }
+    if o.family is .Unix {
+        std.sys.Stdio.eprintln("$label ${o.host}")
+    } else {
+        let addr = endpoint(socket, peer)?
+        std.sys.Stdio.eprintln("$label ${address_text(addr, o.numeric)} ${addr.port()}")
+    }
+}
+
+priv fn serve(socket: std.os.Fd, o: Options) needs {
+    std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, Native,
+} fails { std.os.Errno, std.sys.IoError } {
+    let raw = socket.borrow().raw_fd()
+    if o.udp {
+        if !(o.family is .Unix) { announce("Bound on", socket, false, o)? }
+        if !o.keep {
+            // MSG_PEEK leaves the first packet queued for the regular byte relay.
+            let peer = std.os.sockaddr_in(0, 0)
+            let len = std.os.SockLen { len: 128 }
+            let sample: Vec<u8> = [0]
+            let _ = Native.recvfrom(raw, mut sample.items.slice_mut(0, 1), 2, mut peer, mut len)?
+            let _ = std.os.Libc.connect(raw, peer, len.len)?
+            announce("Connection received on", socket, true, o)?
+        }
+        loop {
+            relay(socket, o)?
+            if !o.keep || o.quit >= 0 { return }
+        }
+    }
+    let _ = std.os.Libc.listen(raw, 1)?
+    announce("Listening on", socket, false, o)?
+    loop {
+        let stream = std.sys.Net.accept(socket)?
+        defer std.sys.Net.close_quiet(move stream)
+        announce("Connection received on", stream, true, o)?
+        relay(stream, o)?
+        if !o.keep { break }
+    }
+}
+
+priv fn listen_ip(o: Options, port: u16, key: [u8]) needs {
+    std.sys.Dns, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, Native,
+} fails { std.os.Errno, std.sys.IoError, Failure } {
+    let addresses = resolve(o.host, port, o.family, o.numeric, false)?
+    let last = std.os.EADDRNOTAVAIL
+    for addr in addresses {
+        let socket = ip_socket(o, addr)?
+        defer std.sys.Net.close_quiet(move socket)
+        configure(socket, o, addr.is_v6())?
+        if o.signed { set_signature(socket, addr, key)? }
+        bind_ip(socket, addr) catch {
+            std.os.Errno { code } => {
+                last = code
+                continue
+            },
+        }
+        serve(socket, o)?
+        return
+    }
+    fail std.os.Errno { code: last }
+}

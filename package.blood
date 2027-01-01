@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.29"
     entry: "bloodcat.main"
-    caps: [.Env, .Net, .Stdio]
-    // POSIX poll supports redirected regular files, unlike Linux epoll.
-    ffi: Ffi {}
+    caps: [.Env, .Net, .Stdio, .Fs, .Clock, .Random, .Tty]
+    // recvfrom with MSG_PEEK identifies the first datagram peer without consuming data.
+    ffi: Ffi { symbols: ["recvfrom", "setsockopt", "getnameinfo", "sendmsg", "malloc", "memcpy", "free"] }
 }
