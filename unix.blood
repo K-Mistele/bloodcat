@@ -1,14 +1,19 @@
 namespace bloodcat
 
-// Linux sockaddr_un shares the first two bytes of sockaddr_storage with sockaddr_in.
-// The path, including the leading NUL for abstract names, starts immediately after them.
+// Both ABIs start sun_path at byte 2. Darwin splits the Linux family word into length and family.
 priv fn unix_address(path: str) -> (std.os.SockAddrIn, u32) fails { Failure } {
     if path.len() > std.os.UNIX_PATH_MAX {
         fail Failure { message: "$path: File name too long" }
     }
     let addr = std.os.sockaddr_in(0, 0)
-    addr.len = std.os.AF_UNIX.to_u8()
     let abstract = path.starts_with("@")
+    let length = path.len().to_u32() + if abstract { 2 } else { 3 }
+    if std.os.macos() {
+        addr.len = length.to_u8()
+        addr.family = std.os.AF_UNIX.to_u8()
+    } else {
+        addr.len = std.os.AF_UNIX.to_u8()
+    }
     for i in 0..path.len() {
         let byte = path.byte(i)
         if i == 0 && abstract { continue }
@@ -20,8 +25,7 @@ priv fn unix_address(path: str) -> (std.os.SockAddrIn, u32) fails { Failure } {
             addr.zero[i - 6] = byte
         }
     }
-    let length: u32 = if abstract { 2 } else { 3 }
-    (addr, path.len().to_u32() + length)
+    (addr, length)
 }
 
 priv fn unix_bind(fd: std.os.Fd, path: str) needs { std.os.Libc } fails { Failure } {
@@ -35,8 +39,7 @@ priv fn unix_session(o: Options) -> u8 needs {
     std.os.Libc, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Clock, Native,
 } fails { Failure, std.os.Errno, std.sys.IoError } {
     let kind = if o.udp { std.os.SOCK_DGRAM } else { std.os.SOCK_STREAM }
-    let raw = std.os.Libc.socket(std.os.AF_UNIX, kind | std.os.SOCK_CLOEXEC, 0)?
-    let socket = std.os.from_raw(raw)
+    let socket = open_socket(std.os.AF_UNIX, kind)?
     defer std.sys.Net.close_quiet(move socket)
     if o.listen {
         unix_bind(socket, o.host)?
@@ -52,7 +55,7 @@ priv fn unix_session(o: Options) -> u8 needs {
         if o.udp && !local.starts_with("@") { std.os.unlink_quiet(local) }
     }
     let (addr, len) = unix_address(o.host)?
-    let _ = std.os.Libc.connect(raw, addr, len) catch {
+    let _ = std.os.Libc.connect(socket.borrow().raw_fd(), addr, len) catch {
         std.os.Errno { code } => fail Failure { message: "${o.host}: ${(std.os.Errno { code }).message()}" },
     }
     if !o.scan { relay(socket, o)? }

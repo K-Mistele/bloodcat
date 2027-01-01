@@ -13,8 +13,8 @@ Bloodcat (Debian netcat-openbsd 1.229-1 interface)
 """
 
 priv const FLAGS: str = """
-  -4 / -6     IPv4 / IPv6 only       -U          Unix socket (use @ for abstract)
-  -u          Datagram mode          -Z          DCCP
+  -4 / -6     IPv4 / IPv6 only       -U          Unix socket (@abstract on Linux)
+  -u          Datagram mode          -Z          DCCP (Linux)
   -l          Listen                 -k          Keep listening
   -s address  Source or bind address -p port     Source or bind port
   -n          Numeric addresses      -v          Verbose diagnostics
@@ -25,9 +25,9 @@ priv const FLAGS: str = """
   -w seconds  Connect/idle timeout   -i seconds  Delay I/O
   -W count    Receive limit          -b          Permit broadcast
   -I bytes    Receive buffer         -O bytes    Send buffer
-  -M ttl      Set packet TTL         -m minttl   Minimum incoming TTL
+  -M ttl      Set packet TTL         -m minttl   Minimum incoming TTL (Linux)
   -T class    IP TOS/traffic class   -D          Socket debugging
-  -S          TCP MD5 signature      -V table    Routing table (unsupported on Linux)
+  -S          TCP MD5 (Linux)        -V table    Routing table (unsupported)
   -X protocol 4, 5, or connect       -x addr[:port]  Use proxy
   -P user     Proxy username         -h          Help
 Ports may be service names, numbers, or inclusive ranges (lo-hi).
@@ -118,6 +118,9 @@ priv fn traffic_class(text: str) -> i32 fails { Failure } {
 }
 
 priv fn flag(mut o: Options, key: str, arg: str) fails { Failure, Usage, Help } {
+    if std.os.macos() && (key == "Z" || key == "S" || key == "m") {
+        fail Failure { message: "-$key is not supported on macOS" }
+    }
     match key {
         "4" => o.family = .V4,
         "6" => o.family = .V6,
@@ -224,6 +227,9 @@ priv fn parse(args: [str], mut signature: std.bytes.Bytes) -> Options
         for j in 1..words.len() { o.ports.push(words[j].clone()) }
     }
     if unix {
+        if std.os.macos() && (o.host.starts_with("@") || o.source.starts_with("@")) {
+            fail Failure { message: "@abstract Unix sockets are not supported on macOS" }
+        }
         if !o.ports.is_empty() { fail Failure { message: "cannot use port with -U" } }
         if o.host.is_empty() { fail Failure { message: "missing socket pathname" } }
         if o.pass_fd { fail Failure { message: "cannot use -F and -U" } }

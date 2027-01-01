@@ -46,3 +46,38 @@ test "address and transport conflicts are rejected" {
         assert missing is .None
     }
 }
+
+test "Unix sockets put the path after the native two-byte header" {
+    let (addr, length) = unix_address("abc")?
+    assert length == 6
+    assert addr.port == 0x6261 && addr.addr == 0x63
+    if std.os.macos() {
+        assert addr.len == 6 && addr.family == 1
+    } else {
+        assert addr.len == 1 && addr.family == 0
+        let (abstract, size) = unix_address("@bc")?
+        assert size == 5 && abstract.port == 0x6200
+    }
+}
+
+@target(os: "macos")
+test "macOS rejects Linux-only flags before prompting or opening sockets" {
+    provide { std.sys.SystemFs, std.sys.Tty.Live } {
+        for args in [
+            ["-S", "localhost", "80"],
+            ["-m1", "localhost", "80"],
+            ["-Z", "localhost", "80"],
+            ["-U", "-l", "@server"],
+            ["-Uu", "-s@client", "server"],
+        ] {
+            let _ = parse_test_args(args) catch {
+                Failure { message } => {
+                    assert message.contains("not supported on macOS")
+                    continue
+                },
+                _ => ?,
+            }
+            assert false
+        }
+    }
+}

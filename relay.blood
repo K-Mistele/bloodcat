@@ -1,6 +1,7 @@
 namespace bloodcat
 
 priv const CHUNK_SIZE: u64 = 16384
+priv const PIPE_BUF: u64 = if std.os.macos() { 512 } else { 4096 }
 
 priv fn next_line(input: [u8], mut cursor: u64, mut output: std.bytes.Bytes, crlf: bool, mut cr: bool) -> bool {
     let end = std.bytes.find_byte(input, cursor, input.len(), '\n')
@@ -86,7 +87,7 @@ priv fn relay(socket: std.os.Fd, o: Options) needs { std.sys.Net, std.sys.Stdio,
         if result == 0 { return }
         if write_output && fds.items[2].revents != 0 {
             // POLLOUT guarantees room for PIPE_BUF, not a full network chunk.
-            let end = std.num.min(written + 4096, incoming.len())
+            let end = std.num.min(written + PIPE_BUF, incoming.len())
             std.sys.Stdio.write_out_no_sigpipe(incoming.view_of()[written..end])?
             written = end
             if written == incoming.len() && o.limit > 0 && packets == o.limit { return }

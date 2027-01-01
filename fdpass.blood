@@ -29,25 +29,71 @@ priv struct PassMessage {
     flags_pad: u32,
 }
 
-priv extern service FdPass {
-    fn malloc(size: u64) -> Option<std.ffi.MutPtr<PassData>> = "malloc"
-    fn free(data: std.ffi.MutPtr<PassData>) = "free"
-    fn memcpy(dst: std.ffi.MutPtr<PassData>, src: PassData, size: u64) -> std.ffi.MutPtr<PassData> = "memcpy"
-    fn sendmsg(fd: i32, msg: PassMessage, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+// Darwin uses socklen_t for both control lengths and 4-byte CMSG alignment, even on LP64.
+@derive(Copy)
+@repr(C)
+priv struct DarwinPassData {
+    base: u64,
+    len: u64,
+    cmsg_len: u32,
+    level: i32,
+    kind: i32,
+    fd: i32,
 }
 
-priv fn pass_fd(socket: std.os.Fd) needs { FdPass, std.os.Libc } fails { std.sys.IoError } {
-    if !std.os.linux() || std.mem.size_of<Box<u8>>() != 8 {
-        fail std.sys.io_of(std.os.ENOTSUP, "sendmsg")
-    }
-    std.os.set_nonblocking(socket) catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, "sendmsg"),
-    }
+@derive(Copy)
+@repr(C)
+priv struct DarwinPassMessage {
+    name: u64,
+    namelen: u32,
+    name_pad: u32,
+    iov: u64,
+    iovlen: i32,
+    iov_pad: u32,
+    control: u64,
+    controllen: u32,
+    flags: i32,
+}
 
-    // Blood lends a record to one C call. Keep both nested pointers valid until sendmsg returns.
+priv extern service FdPass {
+    fn malloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "malloc"
+    fn free(data: std.ffi.MutPtr<u8>) = "free"
+    fn memcpy(dst: std.ffi.MutPtr<u8>, src: PassData, size: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn memcpy_darwin(dst: std.ffi.MutPtr<u8>, src: DarwinPassData, size: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn sendmsg(fd: i32, msg: PassMessage, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn sendmsg_darwin(fd: i32, msg: DarwinPassMessage, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+}
+
+priv fn darwin_send_fd(fd: i32, data: std.ffi.MutPtr<u8>) -> i64 needs { FdPass } fails { std.os.Errno } {
+    let size = std.mem.size_of<DarwinPassData>()
+    let control = std.mem.offset_of<DarwinPassData>("cmsg_len")
+    let length = (size - control).to_u32()
+    FdPass.memcpy_darwin(data, DarwinPassData {
+        base: c"".as_ptr(),
+        len: 1,
+        cmsg_len: length,
+        level: std.os.SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        fd,
+    }, size)
+    let msg = DarwinPassMessage {
+        name: 0,
+        namelen: 0,
+        name_pad: 0,
+        iov: data.raw(),
+        iovlen: 1,
+        iov_pad: 0,
+        control: data.raw() + control,
+        controllen: length,
+        flags: 0,
+    }
+    // stdout is inherited, so suppress SIGPIPE per call instead of changing the caller's socket.
+    let msg_nosignal: i32 = 0x80000
+    FdPass.sendmsg_darwin(1, msg, msg_nosignal)?
+}
+
+priv fn linux_send_fd(fd: i32, data: std.ffi.MutPtr<u8>) -> i64 needs { FdPass } fails { std.os.Errno } {
     let size = std.mem.size_of<PassData>()
-    let .Some(data) = FdPass.malloc(size) else { fail std.sys.io_of(std.os.ENOMEM, "sendmsg") }
-    defer FdPass.free(data)
     let control = std.mem.offset_of<PassData>("cmsg_len")
     FdPass.memcpy(data, PassData {
         base: c"".as_ptr(),
@@ -55,7 +101,7 @@ priv fn pass_fd(socket: std.os.Fd) needs { FdPass, std.os.Libc } fails { std.sys
         cmsg_len: std.mem.offset_of<PassData>("padding") - control,
         level: std.os.SOL_SOCKET,
         kind: SCM_RIGHTS,
-        fd: socket.borrow().raw_fd(),
+        fd,
         padding: 0,
     }, size)
     let msg = PassMessage {
@@ -69,8 +115,26 @@ priv fn pass_fd(socket: std.os.Fd) needs { FdPass, std.os.Libc } fails { std.sys
         flags: 0,
         flags_pad: 0,
     }
+    FdPass.sendmsg(1, msg, std.os.MSG_NOSIGNAL)?
+}
+
+priv fn pass_fd(socket: std.os.Fd) needs { FdPass, std.os.Libc } fails { std.sys.IoError } {
+    if !(std.os.linux() || std.os.macos()) || std.mem.size_of<Box<u8>>() != 8 {
+        fail std.sys.io_of(std.os.ENOTSUP, "sendmsg")
+    }
+    std.os.set_nonblocking(socket) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "sendmsg"),
+    }
+
+    // Blood lends a record to one C call. Keep both nested pointers valid until sendmsg returns.
+    let size = if std.os.macos() { std.mem.size_of<DarwinPassData>() } else { std.mem.size_of<PassData>() }
+    let .Some(data) = FdPass.malloc(size) else { fail std.sys.io_of(std.os.ENOMEM, "sendmsg") }
+    defer FdPass.free(data)
+    let fd = socket.borrow().raw_fd()
     loop {
-        let sent = FdPass.sendmsg(1, msg, std.os.MSG_NOSIGNAL) catch {
+        let sent = try {
+            if std.os.macos() { darwin_send_fd(fd, data)? } else { linux_send_fd(fd, data)? }
+        } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 fail std.sys.io_of(code, "sendmsg")
@@ -79,6 +143,17 @@ priv fn pass_fd(socket: std.os.Fd) needs { FdPass, std.os.Libc } fails { std.sys
         if sent != 1 { fail std.sys.io_of(std.os.EIO, "sendmsg") }
         return
     }
+}
+
+test "Darwin LP64 sendmsg uses CMSG_LEN(4) = CMSG_SPACE(4) = 16" {
+    assert std.mem.size_of<DarwinPassMessage>() == 48
+    assert std.mem.offset_of<DarwinPassMessage>("iov") == 16
+    assert std.mem.offset_of<DarwinPassMessage>("control") == 32
+    assert std.mem.offset_of<DarwinPassMessage>("flags") == 44
+    let control = std.mem.offset_of<DarwinPassData>("cmsg_len")
+    assert control == 16
+    assert std.mem.offset_of<DarwinPassData>("fd") - control == 12
+    assert std.mem.size_of<DarwinPassData>() - control == 16
 }
 
 test "Linux LP64 sendmsg uses CMSG_LEN(4) = 20 and CMSG_SPACE(4) = 24" {
